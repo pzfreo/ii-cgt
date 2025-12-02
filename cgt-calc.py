@@ -42,10 +42,14 @@ def solve_cgt(input_file, country='UK', filter_year=None):
     df['Quantity'] = pd.to_numeric(df['Quantity'], errors='coerce')
     df['Date'] = pd.to_datetime(df['Date'], dayfirst=True, errors='coerce')
 
+    # Identify Transaction Type
     trades = df.dropna(subset=['Quantity']).copy()
     trades['Type'] = trades.apply(lambda row: 'Buy' if row['Debit_Clean'] > 0 else ('Sell' if row['Credit_Clean'] > 0 else 'Unknown'), axis=1)
+    
+    # Calculate Total Value (Implicitly handles FX if columns are GBP)
     trades['Total_Value'] = trades.apply(lambda row: row['Debit_Clean'] if row['Type'] == 'Buy' else row['Credit_Clean'], axis=1)
 
+    # Clean Asset Names
     def clean_asset_name(desc):
         base = re.split(r' Del | Bal ', str(desc))[0]
         base = re.sub(r'^\d+(\.\d+)?\s+', '', base)
@@ -53,8 +57,10 @@ def solve_cgt(input_file, country='UK', filter_year=None):
 
     trades['Asset_Clean'] = trades['Description'].apply(clean_asset_name)
 
+    # Flag Exempt Assets
     def is_exempt(name):
         name_upper = str(name).upper()
+        # Common exempt assets
         return any(x in name_upper for x in ['TREASURY', 'T-BILL', 'GILT', 'UK GOVERNMENT'])
 
     trades['Is_Exempt'] = trades['Asset_Clean'].apply(is_exempt)
@@ -80,6 +86,7 @@ def solve_cgt(input_file, country='UK', filter_year=None):
     # 4. MATCHING LOGIC
     # ---------------------------------------------------------
     cgt_report = []
+    
     all_txs = trades.to_dict('records')
     assets = set(t['Asset_Clean'] for t in all_txs)
 
@@ -87,10 +94,12 @@ def solve_cgt(input_file, country='UK', filter_year=None):
         asset_txs = [t for t in all_txs if t['Asset_Clean'] == asset]
         asset_txs.sort(key=lambda x: x['Date'])
         
+        # Initialize 'Remaining_Qty' for Buys
         for tx in asset_txs:
             if tx['Type'] == 'Buy':
                 tx['Remaining_Qty'] = tx['Quantity']
 
+        # Process Sells
         sells = [t for t in asset_txs if t['Type'] == 'Sell']
         
         for sell in sells:
@@ -102,68 +111,130 @@ def solve_cgt(input_file, country='UK', filter_year=None):
             match_notes = []
             acq_dates = []
             
-            # RULE 1: BED AND BREAKFAST (30 Day Rule)
-            future_buys = [b for b in asset_txs if b['Type'] == 'Buy' and 
-                           b['Date'] > sell_date and 
-                           (b['Date'] - sell_date).days <= 30 and
-                           b['Remaining_Qty'] > 0]
-            future_buys.sort(key=lambda x: x['Date'])
-            
-            for buy in future_buys:
-                if remaining_sell_qty <= 1e-9: break
-                match_qty = min(remaining_sell_qty, buy['Remaining_Qty'])
+            # helper to consume a buy
+            def consume_buy(buy, qty_needed, method_note):
+                nonlocal cost_basis, remaining_sell_qty
+                
+                match_qty = min(qty_needed, buy['Remaining_Qty'])
+                
+                # Pro-rated Cost
                 chunk_cost = (match_qty / buy['Quantity']) * buy['Total_Value']
+                
                 cost_basis += chunk_cost
                 remaining_sell_qty -= match_qty
-                buy['Remaining_Qty'] -= match_qty 
+                buy['Remaining_Qty'] -= match_qty
+                
+                # Record details
                 acq_dates.append(buy['Date'].strftime('%d/%m/%Y'))
-                match_notes.append(f"Matched 30-day Buy ({buy['Date'].strftime('%d/%m/%Y')})")
+                if method_note not in match_notes:
+                    match_notes.append(method_note)
+                elif "Pool" not in method_note and f"{method_note}..." not in match_notes:
+                     # Avoid spamming notes for FIFO multiple matches
+                     match_notes.append(f"{method_note}...")
 
-            # RULE 2: POOL / AVERAGE COST
-            if remaining_sell_qty > 1e-9:
-                pool_candidates = [b for b in asset_txs if b['Type'] == 'Buy' and 
+            # =====================================================
+            # LOGIC BRANCH: UK vs US
+            # =====================================================
+            
+            if country.upper() == 'UK':
+                # --- UK RULE 1: SAME DAY ---
+                # Match buys on the exact same date
+                same_day_buys = [b for b in asset_txs if b['Type'] == 'Buy' and 
+                                 b['Date'] == sell_date and b['Remaining_Qty'] > 0]
+                
+                for buy in same_day_buys:
+                    if remaining_sell_qty <= 1e-9: break
+                    consume_buy(buy, remaining_sell_qty, "Same Day")
+
+                # --- UK RULE 2: BED AND BREAKFAST (Next 30 Days) ---
+                # Match buys in (Sell Date < Buy Date <= Sell Date + 30)
+                future_buys = [b for b in asset_txs if b['Type'] == 'Buy' and 
+                               b['Date'] > sell_date and 
+                               (b['Date'] - sell_date).days <= 30 and
+                               b['Remaining_Qty'] > 0]
+                future_buys.sort(key=lambda x: x['Date']) # Earliest first
+                
+                for buy in future_buys:
+                    if remaining_sell_qty <= 1e-9: break
+                    consume_buy(buy, remaining_sell_qty, f"Matched 30-day Buy ({buy['Date'].strftime('%d/%m/%Y')})")
+
+                # --- UK RULE 3: SECTION 104 POOL ---
+                # Weighted Average of all PRIOR buys
+                if remaining_sell_qty > 1e-9:
+                    pool_candidates = [b for b in asset_txs if b['Type'] == 'Buy' and 
+                                       b['Date'] < sell_date and # Strictly before (Same Day handled above)
+                                       b['Remaining_Qty'] > 0]
+                    
+                    current_pool_qty = sum(b['Remaining_Qty'] for b in pool_candidates)
+                    current_pool_cost = sum((b['Remaining_Qty'] / b['Quantity']) * b['Total_Value'] for b in pool_candidates)
+                    
+                    if current_pool_qty > 0:
+                        match_qty = min(remaining_sell_qty, current_pool_qty)
+                        avg_cost = current_pool_cost / current_pool_qty
+                        
+                        chunk_cost = match_qty * avg_cost
+                        cost_basis += chunk_cost
+                        remaining_sell_qty -= match_qty
+                        
+                        # Reduce pool candidates (FIFO reduction to keep state clean)
+                        qty_to_remove = match_qty
+                        for b in pool_candidates:
+                            if qty_to_remove <= 1e-9: break
+                            take = min(b['Remaining_Qty'], qty_to_remove)
+                            b['Remaining_Qty'] -= take
+                            qty_to_remove -= take
+                        
+                        acq_dates.append("Section 104 Pool")
+                        match_notes.append("Matched S104 Pool")
+                    else:
+                        match_notes.append("MISSING COST BASIS")
+                        acq_dates.append("Unknown")
+
+            else:
+                # =================================================
+                # US MODE: FIFO (First-In, First-Out)
+                # =================================================
+                # 1. Gather all buys ON or BEFORE sell date
+                # 2. Sort by Date Ascending (Oldest First)
+                # 3. Consume strictly in order
+                
+                fifo_candidates = [b for b in asset_txs if b['Type'] == 'Buy' and 
                                    b['Date'] <= sell_date and 
                                    b['Remaining_Qty'] > 0]
                 
-                current_pool_qty = sum(b['Remaining_Qty'] for b in pool_candidates)
-                current_pool_cost = sum((b['Remaining_Qty'] / b['Quantity']) * b['Total_Value'] for b in pool_candidates)
+                # Sort: Date ascending, then by sequence in file (preserve original order for same-day)
+                fifo_candidates.sort(key=lambda x: x['Date'])
                 
-                if current_pool_qty > 0:
-                    match_qty = min(remaining_sell_qty, current_pool_qty)
-                    avg_cost = current_pool_cost / current_pool_qty
-                    chunk_cost = match_qty * avg_cost
-                    cost_basis += chunk_cost
-                    remaining_sell_qty -= match_qty
-                    
-                    qty_to_remove = match_qty
-                    for b in pool_candidates:
-                        if qty_to_remove <= 1e-9: break
-                        available = b['Remaining_Qty']
-                        take = min(available, qty_to_remove)
-                        b['Remaining_Qty'] -= take
-                        qty_to_remove -= take
-                    
-                    acq_dates.append("Pool/Prior")
-                    match_notes.append("Matched Pool")
-                else:
+                for buy in fifo_candidates:
+                    if remaining_sell_qty <= 1e-9: break
+                    consume_buy(buy, remaining_sell_qty, f"FIFO ({buy['Date'].strftime('%d/%m/%Y')})")
+                
+                if remaining_sell_qty > 1e-9:
                     match_notes.append("MISSING COST BASIS")
                     acq_dates.append("Unknown")
 
+            # Final Record
+            gain_loss = sell_proceeds - cost_basis
+            
+            # Clean up notes
+            notes_str = "; ".join(sorted(list(set(match_notes)), key=match_notes.index)) # preserve order, dedup
+            acq_str = "; ".join(sorted(list(set(acq_dates))))
+
             cgt_report.append({
                 'Disposal Date': sell_date,
-                'Acquisition Date': "; ".join(sorted(list(set(acq_dates)))),
+                'Acquisition Date': acq_str,
                 'Tax Year': get_tax_year(sell_date, country),
                 'Asset': asset,
                 'Quantity': sell['Quantity'],
                 'Proceeds': sell_proceeds,
                 'Cost Basis': cost_basis,
-                'Gain/Loss': sell_proceeds - cost_basis,
-                'Calculation Method': "; ".join(match_notes),
+                'Gain/Loss': gain_loss,
+                'Calculation Method': notes_str,
                 'Likely Exempt': sell['Is_Exempt']
             })
 
     # ---------------------------------------------------------
-    # 5. OUTPUT & FILENAMES
+    # 5. OUTPUT GENERATION
     # ---------------------------------------------------------
     results_df = pd.DataFrame(cgt_report)
     
@@ -183,26 +254,28 @@ def solve_cgt(input_file, country='UK', filter_year=None):
 
     # Generate Filename Range
     unique_years = sorted(results_df['Tax Year'].unique())
-    start_label = unique_years[0]
-    end_label = unique_years[-1]
+    if len(unique_years) > 0:
+        start_label = unique_years[0]
+        end_label = unique_years[-1]
 
-    if country.upper() == 'UK':
-        s_y = start_label.split('/')[0]
-        e_y = end_label.split('/')[1]
-        range_str = f"{s_y}-{e_y}"
-    else:
-        if start_label == end_label:
-            range_str = str(start_label)
+        if country.upper() == 'UK':
+            s_y = start_label.split('/')[0]
+            e_y = end_label.split('/')[1]
+            range_str = f"{s_y}-{e_y}"
         else:
-            range_str = f"{start_label}-{end_label}"
+            if start_label == end_label:
+                range_str = str(start_label)
+            else:
+                range_str = f"{start_label}-{end_label}"
+    else:
+        range_str = "Empty"
 
     file_detail = f"cgt_detail_{country}_{range_str}.csv"
     file_summary = f"cgt_summary_{country}_{range_str}.csv"
 
-    # Create Summary (Aggregation)
+    # Create Summary
     taxable_df = results_df[~results_df['Likely Exempt']].copy()
     
-    # *** NEW AGGREGATION HERE ***
     summary_cols = ['Proceeds', 'Cost Basis', 'Gain/Loss']
     summary_df = taxable_df.groupby('Tax Year')[summary_cols].sum().reset_index()
     summary_df = summary_df.sort_values('Tax Year')
@@ -229,19 +302,19 @@ def solve_cgt(input_file, country='UK', filter_year=None):
     if summary_df.empty:
         print("No taxable gains/losses in this period.")
     else:
-        # Use pandas string formatting for a nice table
         print(summary_df.to_string(index=False))
     print("="*60)
     print(f"\nSaved Files:")
-    print(f"1. {file_detail}  (Attach this to tax return if needed)")
-    print(f"2. {file_summary}  (Use these totals for entry)")
+    print(f"1. {file_detail}  (Detail for attachments)")
+    print(f"2. {file_summary}  (Aggregates for tax form)")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Calculate Capital Gains Tax (CGT) from Interactive Investor CSV.",
         epilog="""Examples:
-  python cgt_calculator.py                        # All years, UK Rules
+  python cgt_calculator.py                        # All years, UK Rules (Pooling)
   python cgt_calculator.py -y 2023                # 2023/2024 Tax Year only
+  python cgt_calculator.py --country US           # All years, US Rules (FIFO)
   python cgt_calculator.py --country US -y 2023   # 2023 Calendar Year only
 """,
         formatter_class=argparse.RawTextHelpFormatter
